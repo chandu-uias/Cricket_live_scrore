@@ -16,21 +16,26 @@ Open `http://localhost:3001`.
 
 Copy `.env.example` to `.env`. Provider keys and Redis are optional:
 
-- `AI_ENDPOINT` and `AI_API_KEY` enable provider AI; safe fallbacks remain when absent.
+- `AI_ENDPOINT` and `AI_API_KEY` enable OpenRouter-compatible AI; local commentary and moderation fallbacks remain when absent.
 - `REDIS_URL` enables Redis Pub/Sub across server instances.
+- `DATABASE_URL` enables normalized PostgreSQL persistence for users, matches, balls, predictions, chat and push subscriptions.
 - `ADMIN_EMAIL` and `ADMIN_PASSWORD` bootstrap a server-side admin account.
 - `JWT_SECRET` should be a long random value in production.
 
 ## Scaling
 
-Start Redis and set `REDIS_URL` on every instance. Ball and chat events are published to Redis and delivered to WebSocket clients by each instance. The live ball sequence is stored in append-only match data and replay is resolved from `since`.
+Set up PostgreSQL (for example, Neon) and provide `DATABASE_URL` to persist normalized records across restarts. OpenRouter-compatible providers can be configured through `AI_ENDPOINT`, `AI_API_KEY`, and `AI_MODEL`.
+
+Redis currently fans events out between WebSocket processes, but the demo simulator and in-memory state are not coordinated with a distributed leader/lock. Run one application instance for the demo; multi-instance simulation needs shared state coordination before it is safe.
 
 ## Deployment
 
 The included Dockerfile builds the frontend and starts the Node server on port `3001`. Deploy the container to Render, Railway, Fly.io or another container host, then set environment variables.
 
-For PostgreSQL, set `DATABASE_URL` and optionally run `database/postgres.sql`. The application creates the state table automatically.
+For PostgreSQL, set `DATABASE_URL`; the application creates the normalized tables automatically. `database/postgres.sql` is provided for manual setup.
 For Web Push, set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT`.
+
+The demo completes an innings after 20 overs or 10 wickets, generates a three-highlight summary asynchronously, and begins a new innings while retaining a match-wide increasing ball sequence.
 
 ## API contract
 

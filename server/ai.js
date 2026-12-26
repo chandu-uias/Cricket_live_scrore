@@ -63,18 +63,29 @@ async function moderateChat(text) {
     `Text: ${JSON.stringify(text)}`
   ].join("\n");
   const result = await complete(prompt, 5);
-  return result ? result.toUpperCase().startsWith("SAFE") : true;
+  if (!result) return null;
+  if (result.toUpperCase().startsWith("SAFE")) return true;
+  if (result.toUpperCase().startsWith("BLOCK")) return false;
+  return null;
 }
 
-async function answerMatchQuestion(question, data) {
+async function classifyMatchQuestion(question) {
+  const intents = ["current_score", "top_scorer", "wickets", "overs", "boundaries", "unsupported"];
   const prompt = [
-    "Answer a cricket question only from the supplied JSON.",
-    "If the JSON cannot prove an answer, say that the data is insufficient.",
-    "Never invent player names, numbers or events.",
-    `Question: ${question}`,
-    `Stored data: ${JSON.stringify(data)}`
+    `Classify the question with exactly one label: ${intents.join(", ")}.`,
+    "Only use a supported label when the question clearly asks for that exact match fact.",
+    `Question: ${JSON.stringify(question)}`
   ].join("\n");
-  return (await complete(prompt, 180)) || null;
+  const result = await complete(prompt, 10);
+  const intent = result?.trim().toLowerCase();
+  if (intents.includes(intent)) return intent;
+  const normalized = question.toLowerCase();
+  if (/top scorer|highest scorer|most runs|top score/.test(normalized)) return "top_scorer";
+  if (/wicket/.test(normalized)) return "wickets";
+  if (/over/.test(normalized)) return "overs";
+  if (/boundary|boundaries|fours|sixes/.test(normalized)) return "boundaries";
+  if (/\b(score|runs)\b/.test(normalized) && !/average|predict|top/.test(normalized)) return "current_score";
+  return "unsupported";
 }
 
 async function generateInningsSummary(data) {
@@ -90,4 +101,4 @@ async function generateInningsSummary(data) {
   return result.split(/\n+/).map((item) => item.replace(/^[-*\d.]+\s*/, "").trim()).filter(Boolean).slice(0, 3);
 }
 
-module.exports = { generateCommentary, moderateChat, answerMatchQuestion, generateInningsSummary };
+module.exports = { generateCommentary, moderateChat, classifyMatchQuestion, generateInningsSummary };

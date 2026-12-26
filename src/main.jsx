@@ -60,16 +60,17 @@ function App() {
   }
 
   useEffect(() => {
-    refresh();
     let socket;
     let timer;
+    let cancelled = false;
     function connect() {
       const protocol = location.protocol === "https:" ? "wss:" : "ws:";
       socket = new WebSocket(`${protocol}//${location.host}/ws?matchId=${matchId}&since=${lastSeq.current}`);
       socket.onmessage = (event) => {
         const packet = JSON.parse(event.data);
         if (packet.type === "ball") {
-          lastSeq.current = Math.max(lastSeq.current, packet.seq);
+          if (packet.seq <= lastSeq.current) return;
+          lastSeq.current = packet.seq;
           setBalls((current) => [packet, ...current.filter((ball) => ball.seq !== packet.seq)].slice(0, 20));
           setMatch((current) => current ? {
             ...current,
@@ -90,12 +91,28 @@ function App() {
             ball.seq === packet.seq ? { ...ball, commentary: packet.commentary } : ball));
         } else if (packet.type === "innings-summary") {
           setInningsSummaries((current) => [...current, packet.summary]);
+        } else if (packet.type === "leaderboard") {
+          setLeaderboard(packet.leaderboard);
+        } else if (packet.type === "innings-start") {
+          setMatch((current) => current ? {
+            ...current,
+            innings: packet.innings,
+            score: packet.score
+          } : current);
+        } else if (packet.type === "sync") {
+          setMatch(packet.match);
+          setInningsSummaries(packet.summaries || []);
         }
       };
-      socket.onclose = () => { timer = setTimeout(connect, 1500); };
+      socket.onclose = () => {
+        if (!cancelled) timer = setTimeout(connect, 1500);
+      };
     }
-    connect();
+    refresh().then(() => {
+      if (!cancelled) connect();
+    });
     return () => {
+      cancelled = true;
       clearTimeout(timer);
       socket?.close();
     };
@@ -103,10 +120,11 @@ function App() {
 
   async function submitPrediction() {
     try {
-      const over = (match?.score?.balls || 0) >= 0 ? Math.floor((match?.score?.balls || 0) / 6) + 1 : 1;
+      const balls = match?.score?.balls || 0;
+      const over = Math.ceil(balls / 6) + 1;
       await api(`/api/matches/${matchId}/predictions`, {
         method: "POST",
-        body: JSON.stringify({ innings: 1, over, bucket })
+        body: JSON.stringify({ innings: match?.innings || 1, over, bucket })
       });
       setError("Prediction saved");
     } catch (err) { setError(err.message); }
@@ -217,7 +235,7 @@ function App() {
           <p className="live"><i /> LIVE · DEMO MATCH</p>
           <h1>{match?.teamA || "India"} <span>vs</span> {match?.teamB || "Australia"}</h1>
           <div className="score">{match?.score?.runs || 0}<small>/{match?.score?.wickets || 0}</small></div>
-          <p className="overs">{match?.score?.overs || "0.0"} overs · Run rate {match?.score?.balls ? ((match.score.runs / match.score.balls) * 6).toFixed(2) : "0.00"}</p>
+          <p className="overs">Innings {match?.innings || 1} · {match?.score?.overs || "0.0"} overs · Run rate {match?.score?.balls ? ((match.score.runs / match.score.balls) * 6).toFixed(2) : "0.00"}</p>
         </div>
         <div className="prediction">
           <p>Predict next over</p>

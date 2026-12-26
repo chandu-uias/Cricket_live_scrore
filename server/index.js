@@ -9,7 +9,8 @@ const { WebSocketServer, WebSocket } = require("ws");
 const path = require("path");
 const store = require("./store");
 const webpush = require("web-push");
-const { generateCommentary, moderateChat, answerMatchQuestion, generateInningsSummary } = require("./ai");
+const { generateCommentary, moderateChat, classifyMatchQuestion, generateInningsSummary } = require("./ai");
+const { nextPredictionOver, inningsComplete } = require("./match-rules");
 let Redis;
 try { Redis = require("ioredis"); } catch { Redis = null; }
 
@@ -19,6 +20,10 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3001;
 const JWT_SECRET = process.env.JWT_SECRET || "krikbuzz-local-development-secret";
+if (process.env.NODE_ENV === "production" &&
+    (!process.env.JWT_SECRET || process.env.JWT_SECRET === "replace-with-a-long-random-secret")) {
+  throw new Error("Set a strong JWT_SECRET before running in production");
+}
 const chatWindows = new Map();
 const redisUrl = process.env.REDIS_URL;
 if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY && process.env.VAPID_SUBJECT) {
@@ -60,9 +65,12 @@ async function ensureAdmin() {
     };
     store.data.users.push(admin);
   } else {
+    admin.email = email;
+    admin.passwordHash = await bcrypt.hash(password, 10);
+    admin.name = "Admin";
     admin.role = "admin";
   }
-  store.save();
+  await store.save();
 }
 
 function publicUser(user) {
@@ -109,7 +117,7 @@ app.post("/api/auth/signup", async (req, res) => {
     role: "fan"
   };
   store.data.users.push(user);
-  store.save();
+  await store.save();
   res.status(201).json({ token: tokenFor(user), user: publicUser(user) });
 });
 
@@ -132,34 +140,43 @@ app.get("/api/matches/:id/balls", matchExists, (req, res) => {
   res.json({ balls });
 });
 
-app.post("/api/matches/:id/predictions", auth, matchExists, (req, res) => {
+app.post("/api/matches/:id/predictions", auth, matchExists, async (req, res) => {
   const { innings, over, bucket } = req.body || {};
   if (!["0-5", "6-10", "11+"].includes(bucket)) return res.status(400).json({ error: "Invalid bucket" });
+  if (!Number.isInteger(innings) || !Number.isInteger(over) || req.match.inningsStatus !== "active") {
+    return res.status(400).json({ error: "Invalid innings, over, or inactive innings" });
+  }
+  if (innings !== req.match.innings) return res.status(423).json({ error: "Prediction is for a different innings" });
   const exists = store.data.predictions.some((item) =>
     item.matchId === req.params.id && item.userId === req.user.id && item.innings === innings && item.over === over);
   if (exists) return res.status(409).json({ error: "Prediction already submitted" });
-  const matchBalls = store.data.balls.filter((ball) => ball.matchId === req.params.id);
-  const currentOver = Math.floor(matchBalls.filter((ball) => ball.legal).length / 6);
-  if (over <= currentOver) return res.status(423).json({ error: "Prediction is locked" });
+  const legalBalls = store.data.balls.filter((ball) =>
+    ball.matchId === req.params.id && ball.innings === innings && ball.legal).length;
+  const nextOver = nextPredictionOver(legalBalls);
+  if (over !== nextOver) return res.status(423).json({ error: "Prediction is locked or not for the next over" });
   const prediction = {
     id: `p${Date.now()}${req.user.id}`,
     matchId: req.params.id, userId: req.user.id, innings, over, bucket
   };
   store.data.predictions.push(prediction);
-  store.save();
+  await store.save();
   res.status(201).json(prediction);
 });
 
-app.get("/api/matches/:id/leaderboard", matchExists, (_req, res) => {
+function getLeaderboard(matchId) {
   const users = new Map(store.data.users.map((user) => [user.id, publicUser(user)]));
   const scores = new Map();
-  for (const prediction of store.data.predictions.filter((item) => item.matchId === _req.params.id)) {
+  for (const prediction of store.data.predictions.filter((item) => item.matchId === matchId)) {
     scores.set(prediction.userId, (scores.get(prediction.userId) || 0) + (prediction.points || 0));
   }
-  const leaderboard = [...scores.entries()].map(([userId, points]) => ({
+  return [...scores.entries()].map(([userId, points]) => ({
     user: users.get(userId) || { id: userId, name: "Fan" },
     points
   })).sort((a, b) => b.points - a.points);
+}
+
+app.get("/api/matches/:id/leaderboard", matchExists, (req, res) => {
+  const leaderboard = getLeaderboard(req.params.id);
   res.json({ leaderboard });
 });
 
@@ -168,6 +185,7 @@ app.post("/api/matches/:id/chat", auth, matchExists, async (req, res) => {
   if (!text) return res.status(400).json({ error: "Message is required" });
 
   const safe = await moderateChat(text);
+  if (safe === null) return res.status(503).json({ error: "Moderation is temporarily unavailable" });
   if (!safe) return res.status(422).json({ error: "Message blocked by moderation" });
 
   const now = Date.now();
@@ -186,41 +204,43 @@ app.post("/api/matches/:id/chat", auth, matchExists, async (req, res) => {
     createdAt: new Date().toISOString()
   };
   store.data.chat.push(message);
-  store.save();
+  await store.save();
   broadcast({ type: "chat", message });
   res.status(201).json(message);
 });
 
 app.post("/api/matches/:id/ask", matchExists, async (req, res) => {
   const question = String(req.body?.question || "").trim();
+  if (!question) return res.status(400).json({ error: "Question is required" });
   const balls = store.data.balls.filter((ball) => ball.matchId === req.params.id);
-  const runs = balls.reduce((sum, ball) => sum + ball.runs, 0);
-  const wickets = balls.filter((ball) => ball.wicket).length;
-  const questionLower = question.toLowerCase();
-  let answer;
-  if (/top scorer|highest scorer|top score/.test(questionLower)) {
+  const inningsBalls = balls.filter((ball) => ball.innings === req.match.innings);
+  let answer = "I can only answer questions supported by the stored match data.";
+  const intent = await classifyMatchQuestion(question);
+  if (intent === "top_scorer") {
     const totals = {};
     balls.forEach((ball) => totals[ball.batter] = (totals[ball.batter] || 0) + ball.runs);
     const top = Object.entries(totals).sort((a, b) => b[1] - a[1])[0];
     answer = top ? `${top[0]} is the top scorer with ${top[1]} runs.` : "No batting runs have been recorded.";
-  } else if (/score|runs/.test(questionLower) && !/average|predict/.test(questionLower)) {
-    answer = `The current score is ${runs}/${wickets}.`;
-  } else if (/wicket/.test(questionLower)) {
-    answer = `${wickets} wicket${wickets === 1 ? "" : "s"} have fallen.`;
-  } else {
-    const aiAnswer = await answerMatchQuestion(question, {
-      match: req.match,
-      balls: balls.map(({ type, matchId, commentary, ...ball }) => ball)
-    });
-    answer = aiAnswer || "I can only answer questions supported by the stored match data.";
+  } else if (intent === "current_score") {
+    answer = `The current innings score is ${req.match.score.runs}/${req.match.score.wickets}.`;
+  } else if (intent === "wickets") {
+    const wickets = req.match.score.wickets;
+    answer = `${wickets} wicket${wickets === 1 ? "" : "s"} have fallen in this innings.`;
+  } else if (intent === "overs") {
+    answer = `The current innings is at ${req.match.score.overs} overs.`;
+  } else if (intent === "boundaries") {
+    const fours = inningsBalls.filter((ball) => ball.runs === 4).length;
+    const sixes = inningsBalls.filter((ball) => ball.runs === 6).length;
+    answer = `This innings has ${fours} four${fours === 1 ? "" : "s"} and ${sixes} six${sixes === 1 ? "" : "es"}.`;
   }
   res.json({ answer });
 });
 
-app.post("/api/matches/:id/simulate", auth, matchExists, (req, res) => {
+app.post("/api/matches/:id/simulate", auth, matchExists, async (req, res) => {
   if (req.user.role !== "admin") return res.status(403).json({ error: "Admin role required" });
-  addDemoBall(req.params.id);
-  res.status(201).json(store.data.balls.filter((ball) => ball.matchId === req.params.id).at(-1));
+  const ball = await addDemoBall(req.params.id);
+  if (!ball) return res.status(423).json({ error: "Innings is transitioning" });
+  res.status(201).json(ball);
 });
 
 app.get("/api/matches/:id/chat", matchExists, (req, res) => {
@@ -238,12 +258,15 @@ app.get("/api/matches/:id/innings-summary", matchExists, (req, res) => {
   res.json({ summaries: req.match.inningsSummaries || [] });
 });
 
-app.post("/api/push/subscribe", auth, (req, res) => {
+app.post("/api/push/subscribe", auth, async (req, res) => {
   store.data.pushSubscriptions ||= [];
   const subscription = { userId: req.user.id, ...req.body };
+  if (!subscription.endpoint || !subscription.keys?.p256dh || !subscription.keys?.auth) {
+    return res.status(400).json({ error: "Valid push subscription is required" });
+  }
   const exists = store.data.pushSubscriptions.some((item) => item.endpoint === subscription.endpoint);
   if (!exists) store.data.pushSubscriptions.push(subscription);
-  store.save();
+  await store.save();
   res.status(201).json({ subscribed: true });
 });
 
@@ -258,21 +281,24 @@ const outcomes = [
   { runs: 0, wicket: false }, { runs: 1, wicket: false }, { runs: 1, wicket: true }
 ];
 
-function addDemoBall(matchId) {
+async function addDemoBall(matchId) {
   const match = store.data.matches.find((item) => item.id === matchId);
+  if (!match || match.inningsStatus !== "active") return null;
+  const inningsBalls = store.data.balls.filter((ball) =>
+    ball.matchId === matchId && ball.innings === match.innings);
   const previous = store.data.balls.filter((ball) => ball.matchId === matchId);
   const seq = previous.length ? Math.max(...previous.map((ball) => ball.seq)) + 1 : 1;
-  const outcome = outcomes[(seq - 1) % outcomes.length];
-  const legalBallIndex = previous.filter((ball) => ball.legal).length;
+  const outcome = outcomes[inningsBalls.filter((ball) => ball.legal).length % outcomes.length];
+  const legalBallIndex = inningsBalls.filter((ball) => ball.legal).length;
   const over = Math.floor(legalBallIndex / 6);
   const ballInOver = (legalBallIndex % 6) + 1;
   const runs = outcome.runs;
-  const wicket = outcome.wicket;
+  const wicket = outcome.wicket && match.score.wickets < 10;
   const ball = {
     type: "ball",
     seq,
     matchId,
-    innings: 1,
+    innings: match.innings,
     over,
     ball: ballInOver,
     runs,
@@ -291,51 +317,68 @@ function addDemoBall(matchId) {
   };
   store.data.balls.push(ball);
 
-  const legalBalls = store.data.balls.filter((item) => item.matchId === matchId && item.legal);
+  const legalBalls = [...inningsBalls, ball].filter((item) => item.legal);
   match.score.runs = legalBalls.reduce((sum, item) => sum + item.runs, 0);
   match.score.wickets = legalBalls.filter((item) => item.wicket).length;
   match.score.balls = legalBalls.length;
   match.score.overs = `${Math.floor(legalBalls.length / 6)}.${legalBalls.length % 6}`;
-  scoreCompletedOver(matchId);
-  store.save();
+  const overCompleted = scoreCompletedOver(matchId, match.innings, legalBalls);
+  const inningsEnded = inningsComplete(legalBalls.length, match.score.wickets);
+  if (inningsEnded) match.inningsStatus = "complete";
+  await store.save();
 
   broadcast({ ...ball });
-  if (ball.wicket) sendWicketPush(ball);
-  if (legalBalls.length % 120 === 0) createInningsSummary(matchId, legalBalls);
-  generateCommentary(ball).then((commentary) => {
+  if (overCompleted) broadcast({ type: "leaderboard", matchId, leaderboard: getLeaderboard(matchId) });
+  if (ball.wicket) sendWicketPush(ball).catch((error) => console.error("Wicket push failed:", error.message));
+  generateCommentary(ball).then(async (commentary) => {
     ball.commentary = commentary;
-    store.save();
+    await store.save();
     broadcast({ type: "commentary", matchId, seq: ball.seq, commentary });
-  }).catch(() => {});
+  }).catch((error) => console.error("AI commentary update failed:", error.message));
+  if (inningsEnded) {
+    finishInnings(matchId, match.innings, legalBalls).catch((error) =>
+      console.error("Could not finish innings:", error.message));
+  }
   return ball;
 }
 
-async function createInningsSummary(matchId, inningsBalls) {
+async function finishInnings(matchId, inningsNumber, inningsBalls) {
   const match = store.data.matches.find((item) => item.id === matchId);
   if (!match) return;
-  const innings = inningsBalls.slice(-120);
-  const runs = innings.reduce((sum, ball) => sum + ball.runs, 0);
-  const wickets = innings.filter((ball) => ball.wicket).length;
-  const topScorer = Object.entries(innings.reduce((totals, ball) => {
+  const runs = inningsBalls.reduce((sum, ball) => sum + ball.runs, 0);
+  const wickets = inningsBalls.filter((ball) => ball.wicket).length;
+  const topScorer = Object.entries(inningsBalls.reduce((totals, ball) => {
     totals[ball.batter] = (totals[ball.batter] || 0) + ball.runs;
     return totals;
   }, {})).sort((a, b) => b[1] - a[1])[0];
-  let highlights = await generateInningsSummary({
-    innings: (match.inningsSummaries?.length || 0) + 1,
+  const fours = inningsBalls.filter((ball) => ball.runs === 4).length;
+  const sixes = inningsBalls.filter((ball) => ball.runs === 6).length;
+  const generatedHighlights = generateInningsSummary({
+    innings: inningsNumber,
     runs,
     wickets,
+    overs: `${Math.floor(inningsBalls.length / 6)}.${inningsBalls.length % 6}`,
+    fours,
+    sixes,
     topScorer: topScorer ? { name: topScorer[0], runs: topScorer[1] } : null
   });
-  if (!highlights) {
+  match.innings += 1;
+  match.inningsStatus = "active";
+  match.score = { runs: 0, wickets: 0, balls: 0, overs: "0.0" };
+  await store.save();
+  broadcast({ type: "innings-start", matchId, innings: match.innings, score: match.score });
+
+  let highlights = await generatedHighlights;
+  if (!highlights || highlights.length !== 3) {
     highlights = [
-      `${topScorer ? topScorer[0] : "The batting side"} led the scoring.`,
-      `The innings finished on ${runs}/${wickets}.`,
-      `${wickets} wicket${wickets === 1 ? "" : "s"} fell during the innings.`
+      topScorer ? `${topScorer[0]} top-scored with ${topScorer[1]} runs.` : "No batter recorded a run.",
+      `The innings closed at ${runs}/${wickets} after ${Math.floor(inningsBalls.length / 6)}.${inningsBalls.length % 6} overs.`,
+      `${fours} fours and ${sixes} sixes were recorded.`
     ];
   }
   match.inningsSummaries ||= [];
-  match.inningsSummaries.push({ innings: match.inningsSummaries.length + 1, highlights });
-  store.save();
+  match.inningsSummaries.push({ innings: inningsNumber, highlights });
+  await store.save();
   broadcast({ type: "innings-summary", matchId, summary: match.inningsSummaries.at(-1) });
 }
 
@@ -343,25 +386,26 @@ async function sendWicketPush(ball) {
   if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY) return;
   const payload = JSON.stringify({
     title: "Wicket!",
-    body: `${ball.batter} is out. India are batting.`,
+    body: `${ball.batter} is out in innings ${ball.innings}.`,
     url: "/"
   });
   const subscriptions = store.data.pushSubscriptions || [];
-  await Promise.allSettled(subscriptions.map((subscription) =>
-    webpush.sendNotification(subscription, payload).catch((error) => {
+  await Promise.all(subscriptions.map(async (subscription) => {
+    try {
+      await webpush.sendNotification(subscription, payload);
+    } catch (error) {
       if (error.statusCode === 404 || error.statusCode === 410) {
         store.data.pushSubscriptions = subscriptions.filter((item) => item.endpoint !== subscription.endpoint);
-        store.save();
+        await store.save();
+      } else {
+        console.error("Wicket push delivery failed:", error.message);
       }
-    })
-  ));
+    }
+  }));
 }
 
-function scoreCompletedOver(matchId) {
-  const overBalls = store.data.balls
-    .filter((item) => item.matchId === matchId && item.legal)
-    .sort((a, b) => a.seq - b.seq);
-  if (!overBalls.length || overBalls.length % 6 !== 0) return;
+function scoreCompletedOver(matchId, innings, overBalls) {
+  if (!overBalls.length || overBalls.length % 6 !== 0) return false;
   const overNumber = overBalls.length / 6;
   const start = (overNumber - 1) * 6;
   const runs = overBalls.slice(start, start + 6).reduce((sum, item) => sum + item.runs, 0);
@@ -369,12 +413,13 @@ function scoreCompletedOver(matchId) {
   const bucketIndex = { "0-5": 0, "6-10": 1, "11+": 2 };
 
   store.data.predictions
-    .filter((item) => item.matchId === matchId && item.innings === 1 && item.over === overNumber)
+    .filter((item) => item.matchId === matchId && item.innings === innings && item.over === overNumber)
     .forEach((prediction) => {
       if (prediction.points !== undefined) return;
       const distance = Math.abs(bucketIndex[prediction.bucket] - bucketIndex[bucket]);
       prediction.points = distance === 0 ? 10 : distance === 1 ? 3 : 0;
     });
+  return true;
 }
 
 function broadcast(message) {
@@ -400,17 +445,29 @@ wss.on("connection", (socket, req) => {
     .filter((ball) => ball.matchId === matchId && ball.seq > since)
     .sort((a, b) => a.seq - b.seq);
   missed.forEach((ball) => socket.send(JSON.stringify({ ...ball })));
+  const match = store.data.matches.find((item) => item.id === matchId);
+  if (match) {
+    socket.send(JSON.stringify({
+      type: "sync",
+      match,
+      summaries: match.inningsSummaries || []
+    }));
+  }
 });
 
 app.use(express.static(path.join(__dirname, "..", "dist")));
 app.use((_req, res) => res.sendFile(path.join(__dirname, "..", "dist", "index.html")));
 
-store.init().catch((error) => {
-  console.error("PostgreSQL unavailable; continuing with JSON storage:", error.message);
-}).finally(() => {
-  ensureAdmin().finally(() => {
-    setInterval(() => addDemoBall("demo"), 2500);
+store.init()
+  .then(ensureAdmin)
+  .then(() => {
+    setInterval(() => {
+      addDemoBall("demo").catch((error) => console.error("Demo simulator failed:", error.message));
+    }, 2500);
     server.listen(PORT, "0.0.0.0", () =>
       console.log(`Krikbuzz Live listening on http://0.0.0.0:${PORT}`));
+  })
+  .catch((error) => {
+    console.error("Application startup failed:", error.message);
+    process.exit(1);
   });
-});
