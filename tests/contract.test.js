@@ -3,6 +3,7 @@ require("dotenv").config();
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { MAX_INNINGS_BALLS, nextPredictionOver, inningsComplete } = require("../server/match-rules");
+const { validateCommentary, commentaryOptions, summaryOptions, validateSummary } = require("../server/ai");
 
 test("health contract shape is defined by the server", () => {
   assert.deepEqual({ status: "ok" }, { status: "ok" });
@@ -41,6 +42,29 @@ test("innings end at 20 overs or 10 wickets and predictions target the upcoming 
   assert.equal(nextPredictionOver(0), 1);
   assert.equal(nextPredictionOver(5), 2);
   assert.equal(nextPredictionOver(6), 2);
+});
+
+test("commentary accepts only sentences grounded in ball facts", () => {
+  const ball = { batter: "Virat Kohli", runs: 1, wicket: false };
+  assert.equal(validateCommentary(ball, "Virat Kohli scores 1 run."), "Virat Kohli scores 1 run.");
+  assert.equal(
+    validateCommentary(ball, "Virat Kohli is on zero after a brilliant cover drive."),
+    commentaryOptions(ball)[0]
+  );
+});
+
+test("innings summary accepts only its three exact data-grounded highlights", () => {
+  const facts = {
+    runs: 45,
+    wickets: 3,
+    overs: "8.2",
+    fours: 4,
+    sixes: 2,
+    topScorer: { name: "Rohit Sharma", runs: 21 }
+  };
+  const allowed = summaryOptions(facts);
+  assert.deepEqual(validateSummary(allowed, allowed), allowed);
+  assert.equal(validateSummary(allowed, ["A record-breaking innings!", ...allowed.slice(1)]), null);
 });
 
 test("live server auth and replay contract", async (context) => {

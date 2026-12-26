@@ -17,6 +17,7 @@ Open `http://localhost:3001`.
 Copy `.env.example` to `.env`. Provider keys and Redis are optional:
 
 - `AI_ENDPOINT` and `AI_API_KEY` enable OpenRouter-compatible AI; local commentary and moderation fallbacks remain when absent.
+- `AI_MAX_CALLS_PER_MINUTE` and `AI_MAX_CALLS_PER_DAY` cap provider calls per process; defaults are 4 and 60. Counters reset on restart, so these are usage safeguards, not billing limits.
 - `REDIS_URL` enables Redis Pub/Sub across server instances.
 - `DATABASE_URL` enables normalized PostgreSQL persistence for users, matches, balls, predictions, chat and push subscriptions.
 - `ADMIN_EMAIL` and `ADMIN_PASSWORD` bootstrap a server-side admin account.
@@ -24,7 +25,7 @@ Copy `.env.example` to `.env`. Provider keys and Redis are optional:
 
 ## Scaling
 
-Set up PostgreSQL (for example, Neon) and provide `DATABASE_URL` to persist normalized records across restarts. OpenRouter-compatible providers can be configured through `AI_ENDPOINT`, `AI_API_KEY`, and `AI_MODEL`.
+Set up PostgreSQL (for example, Neon) and provide `DATABASE_URL` to persist normalized records across restarts. A new empty database is initialized with a clean demo match; existing local `data.json` records are not copied to PostgreSQL. OpenRouter-compatible providers can be configured through `AI_ENDPOINT`, `AI_API_KEY`, and `AI_MODEL`.
 
 Redis currently fans events out between WebSocket processes, but the demo simulator and in-memory state are not coordinated with a distributed leader/lock. Run one application instance for the demo; multi-instance simulation needs shared state coordination before it is safe.
 

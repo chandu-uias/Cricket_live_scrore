@@ -58,6 +58,11 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function replaceData(next) {
+  Object.keys(data).forEach((key) => delete data[key]);
+  Object.assign(data, next);
+}
+
 function emptyState() {
   return { users: [], matches: [], balls: [], predictions: [], chat: [], pushSubscriptions: [] };
 }
@@ -156,7 +161,6 @@ async function persist(snapshot) {
 
     await client.query("COMMIT");
     persisted = snapshot;
-    fs.writeFileSync(file, JSON.stringify(snapshot, null, 2));
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
@@ -213,14 +217,14 @@ async function loadPostgresState() {
     })),
     pushSubscriptions: subscriptions.rows.map((row) => row.subscription)
   };
-  Object.keys(data).forEach((key) => delete data[key]);
-  Object.assign(data, loaded);
+  replaceData(loaded);
 }
 
 async function init() {
   if (!process.env.DATABASE_URL) return;
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
+    connectionTimeoutMillis: 8000,
     ssl: process.env.PGSSL === "false" ? false :
       process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : false
   });
@@ -294,13 +298,7 @@ async function init() {
     return;
   }
 
-  data.matches.forEach((match) => {
-    match.innings ||= 1;
-    match.inningsStatus ||= "active";
-    match.inningsSummaries ||= [];
-  });
-  data.balls.forEach((ball) => { ball.innings ||= 1; });
-  data.pushSubscriptions ||= [];
+  replaceData(initial());
   persisted = emptyState();
   await save();
 }
