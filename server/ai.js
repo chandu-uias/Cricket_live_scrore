@@ -1,0 +1,80 @@
+const ENDPOINT = process.env.AI_ENDPOINT;
+const API_KEY = process.env.AI_API_KEY;
+const MODEL = process.env.AI_MODEL || "openai/gpt-4o-mini";
+
+async function complete(prompt, maxTokens = 120) {
+  if (!ENDPOINT || !API_KEY) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+  try {
+    const response = await fetch(ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${API_KEY}`
+      },
+      body: JSON.stringify({
+        model: MODEL,
+        temperature: 0.2,
+        max_tokens: maxTokens,
+        messages: [{ role: "user", content: prompt }]
+      }),
+      signal: controller.signal
+    });
+    if (!response.ok) return null;
+    const body = await response.json();
+    return body.choices?.[0]?.message?.content?.trim() || null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function fallbackCommentary(ball) {
+  if (ball.wicket) return `Wicket! ${ball.batter} is out on the ${ball.ball}${ball.ball === 1 ? "st" : ball.ball === 2 ? "nd" : ball.ball === 3 ? "rd" : "th"} ball.`;
+  if (ball.runs === 6) return "Sent deep into the stands - six runs!";
+  if (ball.runs === 4) return "Finding the boundary with precision - four runs.";
+  if (ball.runs === 0) return "A dot ball: the bowler wins this delivery.";
+  return `${ball.runs} run${ball.runs === 1 ? "" : "s"} collected by ${ball.batter}.`;
+}
+
+async function generateCommentary(ball) {
+  const prompt = [
+    "Write exactly one energetic cricket commentary sentence.",
+    "Use only these facts:",
+    `batter=${ball.batter}`,
+    `bowler=${ball.bowler}`,
+    `runs=${ball.runs}`,
+    `wicket=${ball.wicket}`,
+    `over_ball=${ball.over}.${ball.ball}`,
+    "Do not invent any other fact."
+  ].join("\n");
+  return (await complete(prompt, 50)) || fallbackCommentary(ball);
+}
+
+async function moderateChat(text) {
+  const localBlock = /\b(abuse|hate|idiot|stupid|kill|rape|scam|terrorist)\b/i.test(text);
+  if (localBlock) return false;
+  if (!ENDPOINT || !API_KEY) return true;
+  const prompt = [
+    "Reply only SAFE or BLOCK.",
+    "BLOCK abuse, threats, harassment, sexual content, slurs or hate.",
+    `Text: ${JSON.stringify(text)}`
+  ].join("\n");
+  const result = await complete(prompt, 5);
+  return result ? result.toUpperCase().startsWith("SAFE") : true;
+}
+
+async function answerMatchQuestion(question, data) {
+  const prompt = [
+    "Answer a cricket question only from the supplied JSON.",
+    "If the JSON cannot prove an answer, say that the data is insufficient.",
+    "Never invent player names, numbers or events.",
+    `Question: ${question}`,
+    `Stored data: ${JSON.stringify(data)}`
+  ].join("\n");
+  return (await complete(prompt, 180)) || null;
+}
+
+module.exports = { generateCommentary, moderateChat, answerMatchQuestion };
