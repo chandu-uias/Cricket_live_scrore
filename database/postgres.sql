@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS krikbuzz_state (
+  id INTEGER PRIMARY KEY,
+  state JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

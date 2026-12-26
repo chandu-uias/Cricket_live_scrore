@@ -30,3 +30,37 @@ test("prediction scoring gives 10 exact and 3 adjacent", () => {
   assert.equal(score("6-10", "11+"), 3);
   assert.equal(score("0-5", "11+"), 0);
 });
+
+test("live server auth and replay contract", async (context) => {
+  const base = process.env.TEST_URL || "http://localhost:3001";
+  let health;
+  try {
+    health = await fetch(`${base}/api/health`);
+  } catch (error) {
+    context.skip(`Server is not running: ${error.message}`);
+    return;
+  }
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { status: "ok" });
+
+  const replay = await fetch(`${base}/api/matches/demo/balls?since=0`);
+  assert.equal(replay.status, 200);
+  const body = await replay.json();
+  assert.ok(Array.isArray(body.balls));
+});
+
+test("chat contract rejects an empty message", async (context) => {
+  const base = process.env.TEST_URL || "http://localhost:3001";
+  let response;
+  try {
+    response = await fetch(`${base}/api/matches/demo/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "" })
+    });
+  } catch (error) {
+    context.skip(`Server is not running: ${error.message}`);
+    return;
+  }
+  assert.equal(response.status, 401);
+});

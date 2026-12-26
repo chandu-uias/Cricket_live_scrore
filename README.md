@@ -29,6 +29,9 @@ Start Redis and set `REDIS_URL` on every instance. Ball and chat events are publ
 
 The included Dockerfile builds the frontend and starts the Node server on port `3001`. Deploy the container to Render, Railway, Fly.io or another container host, then set environment variables.
 
+For PostgreSQL, set `DATABASE_URL` and optionally run `database/postgres.sql`. The application creates the state table automatically.
+For Web Push, set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT`.
+
 ## API contract
 
 - `GET /api/health`

@@ -33,6 +33,7 @@ function App() {
   const [authMode, setAuthMode] = useState("login");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [inningsSummaries, setInningsSummaries] = useState([]);
   const [user, setUser] = useState(() => JSON.parse(localStorage.getItem("krikbuzz-user") || "null"));
   const lastSeq = useRef(0);
 
@@ -48,6 +49,8 @@ function App() {
       setLeaderboard(board.leaderboard || []);
       const chatHistory = await api(`/api/matches/${matchId}/chat`);
       setMessages((chatHistory.messages || []).reverse());
+      const summaries = await api(`/api/matches/${matchId}/innings-summary`);
+      setInningsSummaries(summaries.summaries || []);
       setError("");
     } catch (err) {
       setError(err.message);
@@ -85,6 +88,8 @@ function App() {
         } else if (packet.type === "commentary") {
           setBalls((current) => current.map((ball) =>
             ball.seq === packet.seq ? { ...ball, commentary: packet.commentary } : ball));
+        } else if (packet.type === "innings-summary") {
+          setInningsSummaries((current) => [...current, packet.summary]);
         }
       };
       socket.onclose = () => { timer = setTimeout(connect, 1500); };
@@ -145,7 +150,31 @@ function App() {
       return;
     }
     const permission = await Notification.requestPermission();
-    setError(permission === "granted" ? "Wicket notifications enabled" : "Notification permission not granted");
+    if (permission !== "granted") {
+      setError("Notification permission not granted");
+      return;
+    }
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const keyResponse = await api("/api/push/public-key");
+      if (!keyResponse.publicKey) {
+        setError("Wicket notifications enabled in browser; server VAPID keys not configured");
+        return;
+      }
+      const keyBytes = Uint8Array.from(atob(keyResponse.publicKey.replace(/-/g, "+").replace(/_/g, "/"))
+        .split("").map((character) => character.charCodeAt(0)));
+      const subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: keyBytes
+      });
+      await api("/api/push/subscribe", {
+        method: "POST",
+        body: JSON.stringify(subscription)
+      });
+      setError("Wicket push notifications enabled");
+    } catch (err) {
+      setError(err.message || "Could not enable push notifications");
+    }
   }
 
   async function authenticate(event) {
@@ -242,6 +271,18 @@ function App() {
           {messages.length ? messages.map((message) => <p key={message.id}><b>{message.name}</b> {message.text}</p>) : <p className="empty">Chat is ready. Be kind.</p>}
         </div>
       </section>
+
+      {inningsSummaries.length > 0 && (
+        <section className="card chat innings">
+          <h2>AI innings summary</h2>
+          {inningsSummaries.slice(-1).map((summary) => (
+            <div key={summary.innings}>
+              <strong>Innings {summary.innings}</strong>
+              <ol>{summary.highlights.map((highlight, index) => <li key={index}>{highlight}</li>)}</ol>
+            </div>
+          ))}
+        </section>
+      )}
 
       {authOpen && (
         <div className="modal" role="dialog" aria-modal="true" aria-labelledby="auth-title">

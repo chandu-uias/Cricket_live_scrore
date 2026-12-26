@@ -6,7 +6,8 @@ const bcrypt = require("bcryptjs");
 const { WebSocketServer, WebSocket } = require("ws");
 const path = require("path");
 const store = require("./store");
-const { generateCommentary, moderateChat, answerMatchQuestion } = require("./ai");
+const webpush = require("web-push");
+const { generateCommentary, moderateChat, answerMatchQuestion, generateInningsSummary } = require("./ai");
 let Redis;
 try { Redis = require("ioredis"); } catch { Redis = null; }
 
@@ -18,6 +19,13 @@ const PORT = process.env.PORT || 3001;
 const JWT_SECRET = process.env.JWT_SECRET || "krikbuzz-local-development-secret";
 const chatWindows = new Map();
 const redisUrl = process.env.REDIS_URL;
+if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY && process.env.VAPID_SUBJECT) {
+  webpush.setVapidDetails(
+    process.env.VAPID_SUBJECT,
+    process.env.VAPID_PUBLIC_KEY,
+    process.env.VAPID_PRIVATE_KEY
+  );
+}
 let redisPub = null;
 let redisSub = null;
 if (redisUrl && Redis) {
@@ -220,6 +228,14 @@ app.get("/api/matches/:id/chat", matchExists, (req, res) => {
   res.json({ messages });
 });
 
+app.get("/api/push/public-key", (_req, res) => {
+  res.json({ publicKey: process.env.VAPID_PUBLIC_KEY || null });
+});
+
+app.get("/api/matches/:id/innings-summary", matchExists, (req, res) => {
+  res.json({ summaries: req.match.inningsSummaries || [] });
+});
+
 app.post("/api/push/subscribe", auth, (req, res) => {
   store.data.pushSubscriptions ||= [];
   const subscription = { userId: req.user.id, ...req.body };
@@ -282,12 +298,61 @@ function addDemoBall(matchId) {
   store.save();
 
   broadcast({ ...ball });
+  if (ball.wicket) sendWicketPush(ball);
+  if (legalBalls.length % 120 === 0) createInningsSummary(matchId, legalBalls);
   generateCommentary(ball).then((commentary) => {
     ball.commentary = commentary;
     store.save();
     broadcast({ type: "commentary", matchId, seq: ball.seq, commentary });
   }).catch(() => {});
   return ball;
+}
+
+async function createInningsSummary(matchId, inningsBalls) {
+  const match = store.data.matches.find((item) => item.id === matchId);
+  if (!match) return;
+  const innings = inningsBalls.slice(-120);
+  const runs = innings.reduce((sum, ball) => sum + ball.runs, 0);
+  const wickets = innings.filter((ball) => ball.wicket).length;
+  const topScorer = Object.entries(innings.reduce((totals, ball) => {
+    totals[ball.batter] = (totals[ball.batter] || 0) + ball.runs;
+    return totals;
+  }, {})).sort((a, b) => b[1] - a[1])[0];
+  let highlights = await generateInningsSummary({
+    innings: (match.inningsSummaries?.length || 0) + 1,
+    runs,
+    wickets,
+    topScorer: topScorer ? { name: topScorer[0], runs: topScorer[1] } : null
+  });
+  if (!highlights) {
+    highlights = [
+      `${topScorer ? topScorer[0] : "The batting side"} led the scoring.`,
+      `The innings finished on ${runs}/${wickets}.`,
+      `${wickets} wicket${wickets === 1 ? "" : "s"} fell during the innings.`
+    ];
+  }
+  match.inningsSummaries ||= [];
+  match.inningsSummaries.push({ innings: match.inningsSummaries.length + 1, highlights });
+  store.save();
+  broadcast({ type: "innings-summary", matchId, summary: match.inningsSummaries.at(-1) });
+}
+
+async function sendWicketPush(ball) {
+  if (!process.env.VAPID_PUBLIC_KEY || !process.env.VAPID_PRIVATE_KEY) return;
+  const payload = JSON.stringify({
+    title: "Wicket!",
+    body: `${ball.batter} is out. India are batting.`,
+    url: "/"
+  });
+  const subscriptions = store.data.pushSubscriptions || [];
+  await Promise.allSettled(subscriptions.map((subscription) =>
+    webpush.sendNotification(subscription, payload).catch((error) => {
+      if (error.statusCode === 404 || error.statusCode === 410) {
+        store.data.pushSubscriptions = subscriptions.filter((item) => item.endpoint !== subscription.endpoint);
+        store.save();
+      }
+    })
+  ));
 }
 
 function scoreCompletedOver(matchId) {
@@ -312,7 +377,8 @@ function scoreCompletedOver(matchId) {
 
 function broadcast(message) {
   if (redisPub) {
-    redisPub.publish("krikbuzz:balls", JSON.stringify(message));
+    const channel = message.type === "chat" ? "krikbuzz:chat" : "krikbuzz:balls";
+    redisPub.publish(channel, JSON.stringify(message));
   } else {
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN &&
@@ -337,8 +403,12 @@ wss.on("connection", (socket, req) => {
 app.use(express.static(path.join(__dirname, "..", "dist")));
 app.use((_req, res) => res.sendFile(path.join(__dirname, "..", "dist", "index.html")));
 
-ensureAdmin().finally(() => {
-  setInterval(() => addDemoBall("demo"), 2500);
-  server.listen(PORT, "0.0.0.0", () =>
-    console.log(`Krikbuzz Live listening on http://0.0.0.0:${PORT}`));
+store.init().catch((error) => {
+  console.error("PostgreSQL unavailable; continuing with JSON storage:", error.message);
+}).finally(() => {
+  ensureAdmin().finally(() => {
+    setInterval(() => addDemoBall("demo"), 2500);
+    server.listen(PORT, "0.0.0.0", () =>
+      console.log(`Krikbuzz Live listening on http://0.0.0.0:${PORT}`));
+  });
 });

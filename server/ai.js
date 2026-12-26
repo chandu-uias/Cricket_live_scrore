@@ -77,4 +77,17 @@ async function answerMatchQuestion(question, data) {
   return (await complete(prompt, 180)) || null;
 }
 
-module.exports = { generateCommentary, moderateChat, answerMatchQuestion };
+async function generateInningsSummary(data) {
+  const prompt = [
+    "Write exactly 3 cricket highlights.",
+    "Use only the supplied inning JSON.",
+    "No extra facts, numbers or player names unless present in the JSON.",
+    "Return one short highlight per line.",
+    `Stored inning data: ${JSON.stringify(data)}`
+  ].join("\n");
+  const result = await complete(prompt, 180);
+  if (!result) return null;
+  return result.split(/\n+/).map((item) => item.replace(/^[-*\d.]+\s*/, "").trim()).filter(Boolean).slice(0, 3);
+}
+
+module.exports = { generateCommentary, moderateChat, answerMatchQuestion, generateInningsSummary };

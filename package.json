@@ -8,7 +8,8 @@
     "start": "node server/index.js",
     "build": "vite build",
     "test": "node --test tests/*.test.js",
-    "test:ws": "node tests/realtime.check.js"
+    "test:ws": "node tests/realtime.check.js",
+    "test:all": "npm test && npm run test:ws"
   },
   "keywords": [],
   "author": "",
@@ -20,8 +21,11 @@
     "express": "^5.3.0",
     "ioredis": "^5.8.2",
     "jsonwebtoken": "^9.0.3",
+    "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "supertest": "^7.3.2",
+    "web-push": "^4.0.0",
     "ws": "^8.23.4",
     "zod": "^4.6.7"
   },
