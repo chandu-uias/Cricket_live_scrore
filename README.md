@@ -81,6 +81,7 @@ These contract paths and names are used by the app:
 - `POST /api/matches/:id/chat`
 - `POST /api/matches/:id/ask`
 - `POST /api/matches/:id/simulate` (admin only)
+- `POST /api/matches/:id/reset` (admin only; resets match, balls, predictions, chat, and push subscriptions)
 - WebSocket: `/ws?matchId=<id>&since=<seq>`; ball packets have `type: "ball"` and an increasing integer `seq`.
 
 Additional routes include `GET /api/matches/:id/chat`, `GET /api/matches/:id/innings-summary`, and the `/api/push/*` routes.

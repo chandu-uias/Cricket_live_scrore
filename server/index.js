@@ -243,6 +243,14 @@ app.post("/api/matches/:id/simulate", auth, matchExists, async (req, res) => {
   res.status(201).json(ball);
 });
 
+app.post("/api/matches/:id/reset", auth, matchExists, async (req, res) => {
+  if (req.user.role !== "admin") return res.status(403).json({ error: "Admin role required" });
+  await store.reset();
+  await ensureAdmin();
+  await store.save();
+  res.json({ reset: true, match: store.data.matches.find((item) => item.id === req.params.id) });
+});
+
 app.get("/api/matches/:id/chat", matchExists, (req, res) => {
   const messages = store.data.chat
     .filter((message) => message.matchId === req.params.id)

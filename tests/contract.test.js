@@ -152,6 +152,17 @@ test("configured admin can log in and use admin simulation", async (context) => 
     headers: { Authorization: `Bearer ${token}` }
   });
   assert.equal(simulate.status, 201);
+
+  const reset = await fetch(`${base}/api/matches/demo/reset`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  assert.equal(reset.status, 200);
+  const resetBody = await reset.json();
+  assert.equal(resetBody.reset, true);
+  assert.equal(resetBody.match.score.runs, 0);
+  assert.equal(resetBody.match.score.wickets, 0);
+  assert.equal(resetBody.match.score.balls, 0);
 });
 
 test("predictions are limited to the next over and one per fan", async (context) => {
