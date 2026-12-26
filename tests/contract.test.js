@@ -64,3 +64,31 @@ test("chat contract rejects an empty message", async (context) => {
   }
   assert.equal(response.status, 401);
 });
+
+test("signup creates a fan and fan cannot use admin simulation", async (context) => {
+  const base = process.env.TEST_URL || "http://localhost:3001";
+  let response;
+  try {
+    response = await fetch(`${base}/api/auth/signup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: `fan-${Date.now()}@example.test`,
+        password: "test-password-123",
+        name: "Test Fan"
+      })
+    });
+  } catch (error) {
+    context.skip(`Server is not running: ${error.message}`);
+    return;
+  }
+  assert.equal(response.status, 201);
+  const { token, user } = await response.json();
+  assert.equal(user.role, "fan");
+
+  const simulate = await fetch(`${base}/api/matches/demo/simulate`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  assert.equal(simulate.status, 403);
+});
